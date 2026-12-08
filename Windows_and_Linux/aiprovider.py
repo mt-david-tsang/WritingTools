@@ -19,6 +19,7 @@ Key Components:
 3. Provider Implementations:
     • GeminiProvider – Uses Google’s Generative AI API (Gemini) to generate content.
     • OpenAICompatibleProvider – Connects to any OpenAI-compatible API (v1/chat/completions)
+    • OpenCodeGoProvider – Uses OpenCode Go's OpenAI-compatible API (subscription required)
     • OllamaProvider – Connects to a locally running Ollama server (e.g. for llama.cpp)
 
 Response Flow:
@@ -32,7 +33,11 @@ Note: Streaming has been fully removed throughout the code.
 """
 
 import base64
+import json
 import logging
+import threading
+import urllib.request
+import uuid
 import webbrowser
 from abc import ABC, abstractmethod
 from typing import List
@@ -232,6 +237,49 @@ class DropdownSetting(AIProviderSetting):
             # Focus the input when switching to Custom for better UX
             if is_custom and self.custom_input:
                 self.custom_input.setFocus()
+
+    def set_options(self, options: list):
+        """
+        Replace the preset options while preserving the current selection.
+
+        Used when a provider refreshes its model catalog after the dropdown
+        has already been rendered. If the previously selected value no longer
+        exists, fall back to the "Custom" option (when enabled) so the value
+        is not silently lost.
+        """
+        self.options = list(options)
+        if not self.dropdown:
+            return
+
+        current_value = self.get_value()
+        was_custom = (
+            self.allow_custom
+            and self.dropdown.currentData() == self._CUSTOM_SENTINEL
+        )
+
+        self.dropdown.blockSignals(True)
+        try:
+            self.dropdown.clear()
+            for option, value in self.options:
+                self.dropdown.addItem(option, value)
+            if self.allow_custom:
+                self.dropdown.addItem("🔧 Custom", self._CUSTOM_SENTINEL)
+
+            index = -1 if was_custom else self.dropdown.findData(current_value)
+            if index != -1:
+                self.dropdown.setCurrentIndex(index)
+            elif self.allow_custom:
+                custom_index = self.dropdown.findData(self._CUSTOM_SENTINEL)
+                if custom_index != -1:
+                    self.dropdown.setCurrentIndex(custom_index)
+                    if self.custom_input and current_value:
+                        self.custom_input.setText(current_value)
+            elif self.dropdown.count():
+                self.dropdown.setCurrentIndex(0)
+        finally:
+            self.dropdown.blockSignals(False)
+
+        self._update_custom_input_visibility()
 
     def set_value(self, value):
         self.internal_value = value
@@ -575,6 +623,270 @@ class OpenAICompatibleProvider(AIProvider):
             base_url=self.api_base,
             organization=self.api_organisation,
             project=self.api_project
+        )
+
+    def before_load(self):
+        self.client = None
+
+    def cancel(self):
+        self.close_requested = True
+
+
+class OpenCodeGoProvider(AIProvider):
+    """
+    Provider for OpenCode Go's OpenAI-compatible API.
+
+    Requires an active Go, Go Plus, or Go Teams subscription. The model
+    catalog is fetched once at app start (see `warm_model_cache`) and can be
+    refreshed manually from Settings. Requests send the session header that
+    OpenCode Go uses for routing and prompt caching.
+    """
+
+    BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+    MODELS_URL = "https://opencode.ai/inference/go/v1/models"
+    USER_AGENT = "WritingTools"
+    MODELS_TIMEOUT = 6
+    DEFAULT_MODEL = "deepseek-v4.1-flash"
+
+    # Models that work well for writing tasks, in display order. IDs are
+    # matched against the live catalog; missing entries are skipped.
+    PREFERRED_MODELS = [
+        ("DeepSeek V4.1 Flash", "deepseek-v4.1-flash"),
+        ("GLM-5.3-Flash", "glm-5.3-flash"),
+        ("DeepSeek V4 Pro", "deepseek-v4-pro"),
+        ("Kimi K3", "kimi-k3"),
+        ("Claude Haiku 5.5", "claude-haiku-5-5"),
+    ]
+    FALLBACK_MODELS = [
+        (f"⭐ {display_name}", model_id)
+        for display_name, model_id in PREFERRED_MODELS
+    ]
+    PREFERRED_COUNT = 5
+
+    _model_options = None
+    _model_options_lock = threading.Lock()
+
+    def __init__(self, app):
+        self.close_requested = False
+        self.client = None
+        self._session_id = f"ses_{uuid.uuid4().hex}"
+
+        cached_options = self.get_model_options()
+        settings = [
+            TextSetting(
+                name="api_key",
+                display_name="API Key",
+                description="Paste your OpenCode Go API key here",
+            ),
+            DropdownSetting(
+                name="model_name",
+                display_name="Model",
+                default_value=self.DEFAULT_MODEL,
+                description="Select an OpenCode Go model to use",
+                options=cached_options or self.FALLBACK_MODELS,
+                allow_custom=True,
+                custom_placeholder="e.g., deepseek-v4.1-flash",
+            ),
+        ]
+        super().__init__(
+            app,
+            "OpenCode Go",
+            settings,
+            "• Requires an active Go, Go Plus, or Go Teams subscription.\n"
+            "• Create an API key in the OpenCode Console and paste it here.\n"
+            "• The model list is fetched at startup; use Refresh Models to update it.",
+            "generic",
+            "Get API Key",
+            lambda: webbrowser.open("https://opencode.ai/console"),
+        )
+
+    @classmethod
+    def _build_model_options(cls, entries: list) -> list:
+        """
+        Turn the live catalog into dropdown options.
+
+        Keeps the preferred writing models first, then appends the rest of the
+        catalog in the order the API returned it. Free models are excluded
+        because OpenCode only serves them inside its own app.
+        """
+        models = {}
+        featured_ids = []
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("type") != "chat":
+                continue
+            model_id = entry.get("id")
+            if not model_id:
+                continue
+            go_info = entry.get("go") or {}
+            if not go_info.get("monthly_usage"):
+                continue
+            models[model_id] = entry.get("name") or model_id
+            if go_info.get("featured"):
+                featured_ids.append(model_id)
+
+        options = []
+        used_ids = set()
+
+        def add_option(model_id: str, label: str):
+            options.append((label, model_id))
+            used_ids.add(model_id)
+
+        for _display_name, model_id in cls.PREFERRED_MODELS:
+            if model_id in models:
+                add_option(model_id, f"⭐ {models[model_id]}")
+
+        # If a preferred model disappeared, fill its slot with featured models.
+        for model_id in featured_ids:
+            if len(options) >= cls.PREFERRED_COUNT:
+                break
+            if model_id not in used_ids and model_id in models:
+                add_option(model_id, f"⭐ {models[model_id]}")
+
+        for model_id, display_name in models.items():
+            if model_id not in used_ids:
+                add_option(model_id, display_name)
+
+        return options
+
+    @classmethod
+    def _fetch_model_options(cls) -> list:
+        request = urllib.request.Request(
+            cls.MODELS_URL,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": cls.USER_AGENT,
+            },
+        )
+        with urllib.request.urlopen(request, timeout=cls.MODELS_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+
+        entries = payload.get("data", []) if isinstance(payload, dict) else []
+        if not isinstance(entries, list):
+            return []
+        return cls._build_model_options(entries)
+
+    @classmethod
+    def get_model_options(cls):
+        """Return the cached catalog, or None if it has never been fetched."""
+        with cls._model_options_lock:
+            if cls._model_options is None:
+                return None
+            return list(cls._model_options)
+
+    @classmethod
+    def warm_model_cache(cls):
+        """Fetch the catalog once at app start. Never raises."""
+        with cls._model_options_lock:
+            if cls._model_options is not None:
+                return
+        try:
+            options = cls._fetch_model_options()
+        except Exception as e:
+            logging.warning(f"Could not fetch OpenCode Go model list: {e}")
+            return
+        if not options:
+            logging.warning("OpenCode Go model list was empty.")
+            return
+        with cls._model_options_lock:
+            if cls._model_options is None:
+                cls._model_options = options
+
+    @classmethod
+    def refresh_model_options(cls) -> list:
+        """Force a catalog refresh. Raises on network/parse failures."""
+        options = cls._fetch_model_options()
+        if not options:
+            raise RuntimeError("OpenCode Go returned an empty model list.")
+        with cls._model_options_lock:
+            cls._model_options = options
+        return list(options)
+
+    def get_response(self, system_instruction: str, prompt: str | list,
+                     return_response: bool = False) -> str:
+        """
+        Send a non-streaming chat request to OpenCode Go.
+
+        Temperature is intentionally omitted: several models in the catalog
+        reject custom sampling parameters. Status-specific messages make
+        subscription and region restrictions easier to diagnose.
+        """
+        self.close_requested = False
+
+        if isinstance(prompt, list):
+            messages = prompt
+        else:
+            messages = [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": prompt},
+            ]
+
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model_name,
+                messages=messages,
+                stream=False,
+            )
+            response_text = (response.choices[0].message.content or "").strip()
+
+            if not return_response and not hasattr(self.app, 'current_response_window'):
+                self.app.output_ready_signal.emit(response_text)
+            return response_text
+
+        except Exception as e:
+            status_code = getattr(e, "status_code", None)
+            logging.error(f"Error while generating OpenCode Go content: {e}")
+            if status_code == 401:
+                self.app.show_message_signal.emit(
+                    "Authentication Error",
+                    "OpenCode rejected the API key. Check your key in Settings.",
+                )
+            elif status_code == 403:
+                self.app.show_message_signal.emit(
+                    "OpenCode Go Access Denied",
+                    "Your API key is valid, but this model is not available. "
+                    "Check your Go subscription and your workspace's region/privacy settings.",
+                )
+            elif status_code == 429:
+                self.app.show_message_signal.emit(
+                    "Usage Limit Hit",
+                    "You have reached an OpenCode Go usage limit. Try again later "
+                    "or switch to another model.",
+                )
+            else:
+                self.app.show_message_signal.emit(
+                    "Error", f"An error occurred: {e}"
+                )
+            return ""
+
+        finally:
+            self.close_requested = False
+
+    def load_config(self, config: dict):
+        """Deobfuscate the API key before loading it."""
+        if 'api_key' in config:
+            config = config.copy()
+            config['api_key'] = deobfuscate_api_key(config['api_key'])
+        super().load_config(config)
+
+    def save_config(self):
+        """Obfuscate the API key before saving it."""
+        config = {}
+        for setting in self.settings:
+            value = setting.get_value()
+            if setting.name == 'api_key':
+                value = obfuscate_api_key(value)
+            config[setting.name] = value
+        self.app.config["providers"][self.provider_name] = config
+        self.app.save_config(self.app.config)
+
+    def after_load(self):
+        self.client = OpenAI(
+            api_key=self.api_key,
+            base_url=self.BASE_URL,
+            default_headers={
+                "User-Agent": self.USER_AGENT,
+                "x-opencode-session": self._session_id,
+            },
         )
 
     def before_load(self):

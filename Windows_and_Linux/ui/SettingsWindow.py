@@ -1,7 +1,9 @@
+import logging
 import os
 import sys
+import threading
 
-from aiprovider import AIProvider
+from aiprovider import AIProvider, deobfuscate_api_key
 from PySide6 import QtCore, QtWidgets
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QHBoxLayout, QRadioButton, QScrollArea
@@ -17,6 +19,7 @@ class SettingsWindow(QtWidgets.QWidget):
     Now with scrolling support for better usability on smaller screens.
     """
     close_signal = QtCore.Signal()
+    model_options_loaded = QtCore.Signal(object)
 
     def __init__(self, app, providers_only=False):
         super().__init__()
@@ -29,6 +32,8 @@ class SettingsWindow(QtWidgets.QWidget):
         self.provider_container = None
         self.autostart_checkbox = None
         self.shortcut_input = None
+        self._active_model_setting = None
+        self.model_options_loaded.connect(self._on_model_options_loaded)
         self.init_ui()
         self.retranslate_ui()
 
@@ -40,6 +45,9 @@ class SettingsWindow(QtWidgets.QWidget):
         """
         Initialize the user interface for the provider, including logo, name, description and all settings.
         """
+        # Invalidate any in-flight model catalog refresh from the previous view.
+        self._active_model_setting = None
+
         if self.current_provider_layout:
             self.current_provider_layout.setParent(None)
             UIUtils.clear_layout(self.current_provider_layout)
@@ -142,11 +150,117 @@ class SettingsWindow(QtWidgets.QWidget):
             self.app.config["providers"][provider.provider_name] = {}
 
         # Add provider settings
+        provider_config = self.app.config["providers"][provider.provider_name]
         for setting in provider.settings:
-            setting.set_value(self.app.config["providers"][provider.provider_name].get(setting.name, setting.default_value))
+            value = provider_config.get(setting.name, setting.default_value)
+            # Obfuscated keys stay encrypted on disk, but must be shown as
+            # plaintext in the text field (and re-obfuscated on save).
+            if setting.name == "api_key":
+                value = deobfuscate_api_key(value)
+            setting.set_value(value)
             setting.render_to_layout(self.current_provider_layout)
 
+        # Providers with a live catalog can show the cached list immediately and
+        # offer a manual refresh button. Fetching happens at app start, so this
+        # path never blocks the settings UI.
+        model_setting = next(
+            (setting for setting in provider.settings if setting.name == "model_name"),
+            None,
+        )
+        if model_setting is not None and hasattr(provider, "get_model_options"):
+            cached_options = provider.get_model_options()
+            if cached_options:
+                model_setting.set_options(cached_options)
+        if model_setting is not None and hasattr(provider, "refresh_model_options"):
+            self._add_model_refresh_controls(
+                provider, model_setting, self.current_provider_layout
+            )
+
         layout.addLayout(self.current_provider_layout)
+
+    def _add_model_refresh_controls(self, provider: AIProvider, setting, layout):
+        """Add a manual refresh button for providers with a live model catalog."""
+        refresh_row = QtWidgets.QHBoxLayout()
+        refresh_row.addStretch()
+
+        refresh_button = QtWidgets.QPushButton(_("Refresh Models"))
+        refresh_button.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {'#4CAF50' if colorMode == 'dark' else '#008CBA'};
+                color: white;
+                padding: 8px;
+                font-size: 15px;
+                border: none;
+                border-radius: 5px;
+            }}
+            QPushButton:hover {{
+                background-color: {'#45a049' if colorMode == 'dark' else '#007095'};
+            }}
+            QPushButton:disabled {{
+                background-color: {'#555' if colorMode == 'dark' else '#aaa'};
+            }}
+        """)
+        refresh_button.setToolTip(
+            _("Fetch the latest model list from OpenCode Go.")
+        )
+        refresh_button.clicked.connect(
+            lambda: self._refresh_model_options(provider, setting, refresh_button)
+        )
+        refresh_row.addWidget(refresh_button)
+        layout.addLayout(refresh_row)
+
+        self._active_model_setting = setting
+
+    def _refresh_model_options(self, provider: AIProvider, setting, button):
+        """Fetch the catalog in the background and update the dropdown."""
+        if not button.isEnabled():
+            return
+        button.setEnabled(False)
+        button.setText(_("Refreshing..."))
+
+        def fetch_thread():
+            try:
+                options = provider.refresh_model_options()
+                error = None
+            except Exception as e:
+                logging.error(f"Could not refresh OpenCode Go model list: {e}")
+                options = None
+                error = str(e)
+            self.model_options_loaded.emit({
+                "setting": setting,
+                "button": button,
+                "options": options,
+                "error": error,
+            })
+
+        threading.Thread(target=fetch_thread, daemon=True).start()
+
+    def _on_model_options_loaded(self, payload):
+        """Apply a background catalog refresh on the UI thread."""
+        setting = payload.get("setting")
+        button = payload.get("button")
+        if setting is None or setting is not self._active_model_setting:
+            return
+
+        try:
+            if payload.get("options"):
+                setting.set_options(payload["options"])
+        except RuntimeError:
+            # The settings view was closed while the request was in flight.
+            return
+
+        try:
+            button.setEnabled(True)
+            button.setText(_("Refresh Models"))
+        except RuntimeError:
+            return
+
+        if payload.get("error"):
+            QtWidgets.QMessageBox.warning(
+                self,
+                _("Model list"),
+                _("Could not refresh the model list.") + f"\n\n{payload['error']}",
+            )
 
     def init_ui(self):
         """
@@ -383,6 +497,7 @@ class SettingsWindow(QtWidgets.QWidget):
 
     def closeEvent(self, event):
         """Handle window close event."""
+        self._active_model_setting = None
         if self.providers_only:
             self.close_signal.emit()
         super().closeEvent(event)

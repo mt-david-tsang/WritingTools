@@ -70,7 +70,7 @@ Aside from being the only Windows/Linux program like Apple's Writing Tools, and 
 
 - **More intelligent than Apple's Writing Tools and Grammarly Premium:** Apple uses a tiny 3B parameter model, while Writing Tools lets you use much more advanced models for free (e.g., Gemini 2.0 Flash [~30B]). Grammarly's rule-based NLP can't compete with LLMs.
 - **Completely free and open-source:** No subscriptions or hidden costs. Bloat-free and uses **~0% of your CPU** even when actively using it.
-- **Versatile AI LLM support:** Jump in quickly with the **free Gemini API & Gemini 2.0**, or an extensive range of **local LLMs** (via Ollama [[instructions]](https://github.com/theJayTea/WritingTools?tab=readme-ov-file#-optional-ollama-local-llm-instructions-for-windowslinux-v7-onwards), llama.cpp, KoboldCPP, TabbyAPI, vLLM, etc.) or **cloud-based LLMs** (ChatGPT, Mistral AI, etc.) through Writing Tools' OpenAI-API-compatibility.
+- **Versatile AI LLM support:** Jump in quickly with the **free Gemini API & Gemini 2.0**, **OpenCode Go** (subscription-based), or an extensive range of **local LLMs** (via Ollama [[instructions]](https://github.com/theJayTea/WritingTools?tab=readme-ov-file#-optional-ollama-local-llm-instructions-for-windowslinux-v7-onwards), llama.cpp, KoboldCPP, TabbyAPI, vLLM, etc.) or **cloud-based LLMs** (ChatGPT, Mistral AI, etc.) through Writing Tools' OpenAI-API-compatibility.
 - **Does not mess with your clipboard, and works system-wide.**
 - **Privacy-focused**: Your API key and config files stay on *your* device. NO logging, diagnostic collection, tracking, or ads. Invoked *only* on your command. Local LLMs keep your data on your device & work without the internet.
 - **Supports multiple languages:** Works with any language and translates text better than Google Translate (type "translate to [language]" in `Describe your change...`).
@@ -205,6 +205,14 @@ These instructions are for any Writing Tools version, using the OpenAI-Compatibl
    - API Base URL: `http://localhost:11434/v1`
    - API Model: `llama3.1:8b`
 5. That's it! **Enjoy Writing Tools with _absolute_ privacy and no internet connection!** 🎉 From now on, you'll simply need to launch Ollama and Writing Tools into the background for it to work.
+
+## 🟢 (Optional) OpenCode Go Instructions [Windows/Linux]:
+OpenCode Go is a paid subscription that serves several strong models through an OpenAI-compatible API.
+1. Subscribe to **Go**, **Go Plus**, or **Go Teams** in the [OpenCode Console](https://opencode.ai/console/go).
+2. Create a personal API key under **Account → Personal API keys**.
+3. Open Writing Tools Settings and choose the **OpenCode Go** provider.
+4. Paste your API key and pick a model. Writing Tools fetches the live model list at startup; use **Refresh Models** in Settings to update it. The pinned models at the top (DeepSeek V4.1 Flash, GLM-5.3-Flash, DeepSeek V4 Pro, Kimi K3, Claude Haiku 5.5) work well for writing tasks, and **Custom** accepts any model ID from the [catalog](https://opencode.ai/inference/go/v1/models).
+5. **Note:** OpenCode Go requires an active subscription, and model availability/usage limits depend on your plan and workspace privacy settings.
 
 ## 🐞 Known Issues
 1. Some reported hotkey conflicts on the latest v9 build: will release a maintenance update when I get time!

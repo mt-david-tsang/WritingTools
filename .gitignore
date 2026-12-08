@@ -3,6 +3,9 @@
 .DS_Store
 Windows_and_Linux/config.json
 
+# Python virtual environment
+.venv/
+
 .idea
 **/__pycache__
 **/*.mo
