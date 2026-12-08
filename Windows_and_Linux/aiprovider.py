@@ -599,7 +599,13 @@ class OpenAICompatibleProvider(AIProvider):
                 temperature=0.5,
                 stream=False
             )
-            response_text = response.choices[0].message.content.strip()
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            logging.debug(
+                f"OpenAI-compatible response: model={self.api_model}, "
+                f"finish_reason={choice.finish_reason}, chars={len(content)}"
+            )
+            response_text = content.strip()
 
             if not return_response and not hasattr(self.app, 'current_response_window'):
                 self.app.output_ready_signal.emit(response_text)
@@ -826,7 +832,13 @@ class OpenCodeGoProvider(AIProvider):
                 messages=messages,
                 stream=False,
             )
-            response_text = (response.choices[0].message.content or "").strip()
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            logging.debug(
+                f"OpenCode Go response: model={self.model_name}, "
+                f"finish_reason={choice.finish_reason}, chars={len(content)}"
+            )
+            response_text = content.strip()
 
             if not return_response and not hasattr(self.app, 'current_response_window'):
                 self.app.output_ready_signal.emit(response_text)

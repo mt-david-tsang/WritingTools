@@ -53,6 +53,10 @@ class WritingToolApp(QtWidgets.QApplication):
     hotkey_triggered_signal = Signal()
     followup_response_signal = Signal(str)
 
+    # Keep the generated text on the clipboard long enough for slower target
+    # apps (Word, browser editors) to process Ctrl+V before we restore it.
+    CLIPBOARD_RESTORE_DELAY_MS = 1000
+
 
     def __init__(self, argv):
         super().__init__(argv)
@@ -83,6 +87,14 @@ class WritingToolApp(QtWidgets.QApplication):
         self.hotkey_listener = None
         self.paused = False
         self.toggle_action = None
+
+        # Inline replacement state. The target HWND is captured before the
+        # popup steals focus; the clipboard fields let us restore the user's
+        # clipboard after the target app has had time to consume the paste.
+        self._replacement_target_hwnd = None
+        self._clipboard_restore_backup = None
+        self._clipboard_restore_text = None
+        self._clipboard_restore_token = 0
 
         # Holder for the user's selected text. Populated asynchronously by a
         # background thread so the popup can show instantly — see `_show_popup`
@@ -485,9 +497,17 @@ class WritingToolApp(QtWidgets.QApplication):
         logging.debug(f'Firing button "{button_name}" directly')
 
         # If the popup is currently visible (e.g., user opened it then
-        # pressed a button hotkey), close it so it doesn't compete.
-        if self.popup_window is not None and self.popup_window.isVisible():
+        # pressed a button hotkey), close it so it doesn't compete. Its
+        # previously captured target is still the right window.
+        popup_was_visible = (
+            self.popup_window is not None and self.popup_window.isVisible()
+        )
+        if popup_was_visible:
             self.popup_window.close()
+        else:
+            # Capture focus before any clipboard work so the response can be
+            # pasted back into the window the user was actually editing.
+            self._capture_replacement_target()
 
         # Sanity check: button must still exist in options. Could be stale
         # if options.json was edited externally between registration and
@@ -546,6 +566,12 @@ class WritingToolApp(QtWidgets.QApplication):
         AI request.
         """
         logging.debug('Showing popup window')
+
+        # Remember which window had focus before the popup steals it. If the
+        # response arrives while one of our own windows still owns focus, we
+        # restore this HWND before sending Ctrl+V.
+        if self.popup_window is None or not self.popup_window.isVisible():
+            self._capture_replacement_target()
 
         # Fresh holder per popup. Fire Ctrl+C *before* we create the popup
         # so the keystroke is queued while focus is still on the user's
@@ -610,10 +636,15 @@ class WritingToolApp(QtWidgets.QApplication):
         pressed the hotkey without actually selecting anything, which
         `process_option_thread` reports as a normal error.
         """
-        try:
-            clipboard_backup = pyperclip.paste()
-        except Exception:
-            clipboard_backup = ''
+        # If the previous replacement still owns the clipboard, put the
+        # user's original content back before taking a new snapshot.
+        if self._clipboard_restore_backup is not None:
+            self._restore_clipboard(self._clipboard_restore_token)
+            self._clipboard_restore_token += 1
+
+        # Use the Qt clipboard on the GUI thread. pyperclip's Linux backend
+        # can block forever when Writing Tools itself owns the selection.
+        clipboard_backup = self._get_clipboard_text()
 
         self.clear_clipboard()
 
@@ -653,13 +684,12 @@ class WritingToolApp(QtWidgets.QApplication):
 
         threading.Thread(target=_poll_clipboard, daemon=True).start()
 
-    @staticmethod
-    def clear_clipboard():
+    def clear_clipboard(self):
         """
         Clear the system clipboard.
         """
         try:
-            pyperclip.copy('')
+            self.clipboard().clear()
         except Exception as e:
             logging.error(f'Error clearing clipboard: {e}')
 
@@ -790,65 +820,288 @@ class WritingToolApp(QtWidgets.QApplication):
         response_window.show()
         return response_window
 
+    def _capture_replacement_target(self):
+        """Remember which window should receive the inline replacement."""
+        self._replacement_target_hwnd = None
+        if os.name != 'nt':
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = ctypes.c_void_p
+            hwnd = user32.GetForegroundWindow()
+            self._replacement_target_hwnd = int(hwnd) if hwnd else None
+            logging.debug(f'Replacement target HWND: {self._replacement_target_hwnd}')
+        except Exception as e:
+            logging.warning(f'Could not capture foreground window: {e}')
+
+    def _ensure_replacement_target_focus(self):
+        """
+        Make sure the original target window has focus before pasting.
+
+        Returns False if focus moved to another application or the target
+        window disappeared, so we never paste into an unrelated window.
+        """
+        if os.name != 'nt' or not self._replacement_target_hwnd:
+            return True
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = ctypes.c_void_p
+            user32.IsWindow.argtypes = [ctypes.c_void_p]
+            user32.IsWindow.restype = ctypes.c_bool
+            user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+            user32.SetForegroundWindow.restype = ctypes.c_bool
+            user32.GetWindowThreadProcessId.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_ulong),
+            ]
+            user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+
+            target = self._replacement_target_hwnd
+            if not user32.IsWindow(target):
+                logging.warning('Replacement target window no longer exists')
+                return False
+
+            foreground = user32.GetForegroundWindow()
+            if foreground == target:
+                return True
+
+            if foreground:
+                foreground_pid = ctypes.c_ulong()
+                user32.GetWindowThreadProcessId(
+                    foreground, ctypes.byref(foreground_pid)
+                )
+                if foreground_pid.value != os.getpid():
+                    logging.warning(
+                        'Foreground window changed to another app; '
+                        'leaving the result on the clipboard'
+                    )
+                    return False
+
+            logging.debug('Restoring focus to replacement target')
+            if not user32.SetForegroundWindow(target):
+                # Windows can refuse SetForegroundWindow from a background
+                # process. Attach to the current foreground thread first.
+                kernel32 = ctypes.windll.kernel32
+                user32.AttachThreadInput.argtypes = [
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_bool,
+                ]
+                user32.AttachThreadInput.restype = ctypes.c_bool
+                current_tid = kernel32.GetCurrentThreadId()
+                foreground_tid = (
+                    user32.GetWindowThreadProcessId(foreground, None)
+                    if foreground else 0
+                )
+                target_tid = user32.GetWindowThreadProcessId(target, None)
+                attached = []
+                try:
+                    for thread_id in (foreground_tid, target_tid):
+                        if thread_id and thread_id != current_tid:
+                            user32.AttachThreadInput(
+                                current_tid, thread_id, True
+                            )
+                            attached.append(thread_id)
+                    user32.SetForegroundWindow(target)
+                finally:
+                    for thread_id in attached:
+                        user32.AttachThreadInput(
+                            current_tid, thread_id, False
+                        )
+
+            deadline = time.time() + 0.35
+            while time.time() < deadline:
+                if user32.GetForegroundWindow() == target:
+                    return True
+                time.sleep(0.03)
+
+            logging.warning('Could not restore focus to replacement target')
+            return False
+        except Exception as e:
+            # If we cannot inspect focus, keep the old best-effort behaviour
+            # instead of blocking replacement entirely.
+            logging.warning(f'Could not verify replacement target focus: {e}')
+            return True
+
+    @staticmethod
+    def _normalize_clipboard_text(text):
+        return (text or '').replace('\r\n', '\n').replace('\r', '\n')
+
+    def _get_clipboard_text(self):
+        try:
+            return self.clipboard().text() or ''
+        except Exception as e:
+            logging.error(f'Could not read clipboard: {e}')
+            return ''
+
+    def _set_clipboard_text(self, text):
+        for attempt in range(3):
+            try:
+                self.clipboard().setText(text)
+                if (
+                    self._normalize_clipboard_text(self.clipboard().text())
+                    == self._normalize_clipboard_text(text)
+                ):
+                    return True
+            except Exception as e:
+                logging.warning(
+                    f'Clipboard write attempt {attempt + 1} failed: {e}'
+                )
+            time.sleep(0.05)
+        return False
+
+    def _begin_clipboard_replacement(self, text):
+        """Back up the clipboard and put the generated text on it."""
+        if self._clipboard_restore_backup is None:
+            self._clipboard_restore_backup = self._get_clipboard_text()
+        return self._set_clipboard_text(text)
+
+    def _schedule_clipboard_restore(self, text):
+        """Restore the user's clipboard after the target has had time to paste."""
+        self._clipboard_restore_text = text
+        self._clipboard_restore_token += 1
+        token = self._clipboard_restore_token
+        QtCore.QTimer.singleShot(
+            self.CLIPBOARD_RESTORE_DELAY_MS,
+            lambda: self._restore_clipboard(token),
+        )
+
+    def _restore_clipboard(self, token):
+        if token != self._clipboard_restore_token:
+            return
+
+        expected = self._normalize_clipboard_text(self._clipboard_restore_text)
+        current = self._normalize_clipboard_text(self._get_clipboard_text())
+        backup = (
+            self._clipboard_restore_backup
+            if self._clipboard_restore_backup is not None
+            else ''
+        )
+
+        if current == expected:
+            try:
+                self.clipboard().setText(backup)
+                logging.debug('Restored clipboard after replacement')
+            except Exception as e:
+                logging.error(f'Could not restore clipboard: {e}')
+        else:
+            logging.debug(
+                'Clipboard changed after replacement; leaving current contents'
+            )
+
+        self._clipboard_restore_backup = None
+        self._clipboard_restore_text = None
+
+    def _cancel_clipboard_restore(self):
+        """Cancel a pending restore and leave the current clipboard alone."""
+        self._clipboard_restore_token += 1
+        self._clipboard_restore_backup = None
+        self._clipboard_restore_text = None
+
+    def _paste_inline_text(self, text):
+        """Copy the result and send Ctrl+V to the original target window."""
+        if not self._begin_clipboard_replacement(text):
+            self._cancel_clipboard_restore()
+            self.show_message_signal.emit(
+                'Replacement Failed',
+                'Could not copy the AI result to the clipboard. '
+                'Check clipboard access and try again.'
+            )
+            return
+
+        if not self._ensure_replacement_target_focus():
+            self._cancel_clipboard_restore()
+            self.show_message_signal.emit(
+                'Replacement Failed',
+                'The source window could not be focused. '
+                'The AI result is on your clipboard; paste it manually.'
+            )
+            return
+
+        try:
+            kbrd = pykeyboard.Controller()
+            kbrd.press(pykeyboard.Key.ctrl.value)
+            kbrd.press('v')
+            kbrd.release('v')
+            kbrd.release(pykeyboard.Key.ctrl.value)
+        except Exception as e:
+            self._cancel_clipboard_restore()
+            logging.error(f'Could not send paste shortcut: {e}')
+            self.show_message_signal.emit(
+                'Replacement Failed',
+                f'Could not send Ctrl+V. The AI result is on your clipboard.\n\n{e}'
+            )
+            return
+
+        self._schedule_clipboard_restore(text)
+        logging.debug(f'Paste dispatched for {len(text)} characters')
+
     def replace_text(self, new_text):
         """
         Replaces the text by pasting in the LLM generated text. With "Key Points" and "Summary", invokes a window with the output instead.
         """
         error_message = 'ERROR_TEXT_INCOMPATIBLE_WITH_REQUEST'
 
-        # Confirm new_text exists and is a string
-        if new_text and isinstance(new_text, str):
-            self.output_queue += new_text
-            current_output = self.output_queue.strip()  # Strip whitespace for comparison
+        # Gemini calls replace_text(True) after emitting its response; ignore
+        # non-string values instead of treating them as empty output.
+        if not isinstance(new_text, str):
+            logging.debug('Ignoring non-string replacement value')
+            return
 
-            # If the new text is the error message, show a message box
-            if current_output == error_message:
-                self.show_message_signal.emit('Error', 'The text is incompatible with the requested change.')
+        if not new_text.strip():
+            logging.warning('AI provider returned an empty response')
+            if not hasattr(self, 'current_response_window'):
+                self.output_queue = ""
+            self.show_message_signal.emit(
+                'Empty Response',
+                'The AI returned an empty response. '
+                'Try again or switch to another model.'
+            )
+            return
+
+        self.output_queue += new_text
+        current_output = self.output_queue.strip()  # Strip whitespace for comparison
+
+        # If the new text is the error message, show a message box
+        if current_output == error_message:
+            self.show_message_signal.emit('Error', 'The text is incompatible with the requested change.')
+            return
+
+        # Check if we're building up to the error message (to prevent partial pasting)
+        if len(current_output) <= len(error_message):
+            clean_current = ''.join(current_output.split())
+            clean_error = ''.join(error_message.split())
+            if clean_current == clean_error[:len(clean_current)]:
                 return
 
-            # Check if we're building up to the error message (to prevent partial pasting)
-            if len(current_output) <= len(error_message):
-                clean_current = ''.join(current_output.split())
-                clean_error = ''.join(error_message.split())
-                if clean_current == clean_error[:len(clean_current)]:
-                    return
+        logging.debug(f'Processing output text ({len(self.output_queue)} chars)')
+        is_inline = not hasattr(self, 'current_response_window')
+        try:
+            # For Summary and Key Points, show in response window
+            if not is_inline:
+                self.current_response_window.append_text(new_text)
 
-            logging.debug('Processing output text')
-            try:
-                # For Summary and Key Points, show in response window
-                if hasattr(self, 'current_response_window'):
-                    self.current_response_window.append_text(new_text)
-                    
-                    # If this is the initial response, add it to chat history
-                    if len(self.current_response_window.chat_history) == 1:  # Only original text exists
-                        self.current_response_window.chat_history.append({
-                            "role": "assistant",
-                            "content": self.output_queue.rstrip('\n')
-                        })
-                else:
-                    # For other options, use the original clipboard-based replacement
-                    clipboard_backup = pyperclip.paste()
-                    cleaned_text = self.output_queue.rstrip('\n')
-                    pyperclip.copy(cleaned_text)
-                    
-                    kbrd = pykeyboard.Controller()
-                    def press_ctrl_v():
-                        kbrd.press(pykeyboard.Key.ctrl.value)
-                        kbrd.press('v')
-                        kbrd.release('v')
-                        kbrd.release(pykeyboard.Key.ctrl.value)
-
-                    press_ctrl_v()
-                    time.sleep(0.2)
-                    pyperclip.copy(clipboard_backup)
-
-                if not hasattr(self, 'current_response_window'):
-                    self.output_queue = ""
-
-            except Exception as e:
-                logging.error(f'Error processing output: {e}')
-        else:
-            logging.debug('No new text to process')
+                # If this is the initial response, add it to chat history
+                if len(self.current_response_window.chat_history) == 1:  # Only original text exists
+                    self.current_response_window.chat_history.append({
+                        "role": "assistant",
+                        "content": self.output_queue.rstrip('\n')
+                    })
+            else:
+                # For other options, replace the selected text in the target app.
+                self._paste_inline_text(self.output_queue.rstrip('\n'))
+        except Exception as e:
+            logging.error(f'Error processing output: {e}', exc_info=True)
+            self.show_message_signal.emit(
+                'Replacement Failed',
+                f'An error occurred while replacing the selected text: {e}'
+            )
+        finally:
+            # Never let a failed replacement leak into the next request.
+            if is_inline:
+                self.output_queue = ""
 
     def create_tray_icon(self):
         """
