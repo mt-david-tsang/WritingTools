@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -12,6 +13,7 @@ import pyperclip
 import ui.AboutWindow
 import ui.CustomPopupWindow
 import ui.OnboardingWindow
+import ui.ProcessingIndicator
 import ui.ResponseWindow
 import ui.SettingsWindow
 from aiprovider import (
@@ -52,6 +54,8 @@ class WritingToolApp(QtWidgets.QApplication):
     show_message_signal = Signal(str, str)  # a signal for showing message boxes
     hotkey_triggered_signal = Signal()
     followup_response_signal = Signal(str)
+    processing_started_signal = Signal(int)
+    processing_finished_signal = Signal(int)
 
     # Keep the generated text on the clipboard long enough for slower target
     # apps (Word, browser editors) to process Ctrl+V before we restore it.
@@ -65,6 +69,11 @@ class WritingToolApp(QtWidgets.QApplication):
         self.output_ready_signal.connect(self.replace_text)
         self.show_message_signal.connect(self.show_message_box)
         self.hotkey_triggered_signal.connect(self.on_hotkey_pressed)
+        self.processing_started_signal.connect(self._schedule_processing_indicator)
+        self.processing_finished_signal.connect(self._finish_processing_indicator)
+        self.processing_indicator = None
+        self._processing_token = 0
+        self._restarting = False
         self.config = None
         self.config_path = None
         self.load_config()
@@ -92,6 +101,7 @@ class WritingToolApp(QtWidgets.QApplication):
         # popup steals focus; the clipboard fields let us restore the user's
         # clipboard after the target app has had time to consume the paste.
         self._replacement_target_hwnd = None
+        self._selection_end_point = None
         self._clipboard_restore_backup = None
         self._clipboard_restore_text = None
         self._clipboard_restore_token = 0
@@ -334,9 +344,17 @@ class WritingToolApp(QtWidgets.QApplication):
                 'Writing Tools Updated',
                 'Writing Tools has just completed an internal update '
                 '(your config.json was migrated to the current format).\n\n'
-                'Please restart Writing Tools.'
+                'Writing Tools will restart now to apply the update.'
             )
-            sys.exit(0)
+            if self._launch_restart_process():
+                sys.exit(0)
+
+            QMessageBox.warning(
+                None,
+                'Restart Failed',
+                'Writing Tools could not restart automatically. '
+                'Please close and reopen it manually.'
+            )
 
     def load_options(self):
         """
@@ -496,6 +514,8 @@ class WritingToolApp(QtWidgets.QApplication):
         """
         logging.debug(f'Firing button "{button_name}" directly')
 
+        self._cancel_processing_indicator()
+
         # If the popup is currently visible (e.g., user opened it then
         # pressed a button hotkey), close it so it doesn't compete. Its
         # previously captured target is still the right window.
@@ -549,6 +569,8 @@ class WritingToolApp(QtWidgets.QApplication):
             logging.debug("Cancelling current provider's request")
             self.current_provider.cancel()
             self.output_queue = ""
+
+        self._cancel_processing_indicator()
 
         # noinspection PyTypeChecker
         QtCore.QMetaObject.invokeMethod(self, "_show_popup", QtCore.Qt.ConnectionType.QueuedConnection)
@@ -708,9 +730,16 @@ class WritingToolApp(QtWidgets.QApplication):
         if hasattr(self, 'current_response_window'):
             delattr(self, 'current_response_window')
 
+        processing_token = None
+        option_config = (self.options or {}).get(option, {})
+        if not option_config.get('open_in_window', False):
+            self._processing_token += 1
+            processing_token = self._processing_token
+            self.processing_started_signal.emit(processing_token)
+
         threading.Thread(
             target=self.process_option_thread,
-            args=(option, custom_change),
+            args=(option, custom_change, processing_token),
             daemon=True
         ).start()
 
@@ -730,7 +759,18 @@ class WritingToolApp(QtWidgets.QApplication):
             }
         ]
 
-    def process_option_thread(self, option, custom_change=None):
+    def process_option_thread(self, option, custom_change=None, processing_token=None):
+        """
+        Wrap the option worker so the inline processing indicator always ends,
+        including on early returns, provider errors, and cancellation.
+        """
+        try:
+            self._process_option_worker(option, custom_change)
+        finally:
+            if processing_token is not None:
+                self.processing_finished_signal.emit(processing_token)
+
+    def _process_option_worker(self, option, custom_change=None):
         """
         Worker: wait for the background clipboard capture to land, then
         either open a response window (for window-mode options) or set up
@@ -804,11 +844,47 @@ class WritingToolApp(QtWidgets.QApplication):
             else:
                 self.show_message_signal.emit('Error', f'An error occurred: {e}')
 
+    def _get_processing_indicator(self):
+        if self.processing_indicator is None:
+            self.processing_indicator = ui.ProcessingIndicator.ProcessingIndicator()
+        return self.processing_indicator
+
+    def _schedule_processing_indicator(self, token):
+        """Show the spinner after a short delay to avoid flicker."""
+        if token != self._processing_token or self._restarting:
+            return
+        QtCore.QTimer.singleShot(
+            150, lambda: self._show_processing_indicator(token)
+        )
+
+    def _show_processing_indicator(self, token):
+        if token != self._processing_token or self._restarting:
+            return
+        self._get_processing_indicator().show_at(self._selection_end_point)
+
+    def _finish_processing_indicator(self, token):
+        if token != self._processing_token:
+            return
+        # Invalidate pending show timers before hiding.
+        self._processing_token += 1
+        self._hide_processing_indicator()
+
+    def _hide_processing_indicator(self):
+        if self.processing_indicator is not None:
+            self.processing_indicator.hide_indicator()
+
+    def _cancel_processing_indicator(self):
+        """Cancel the current indicator, e.g. when a new hotkey press starts."""
+        self._processing_token += 1
+        self._hide_processing_indicator()
+
     @Slot(str, str)
     def show_message_box(self, title, message):
         """
         Show a message box with the given title and message.
         """
+        # Don't leave the spinner spinning behind a modal error dialog.
+        self._cancel_processing_indicator()
         QMessageBox.warning(None, title, message)
 
     def show_response_window(self, option, text):
@@ -823,6 +899,7 @@ class WritingToolApp(QtWidgets.QApplication):
     def _capture_replacement_target(self):
         """Remember which window should receive the inline replacement."""
         self._replacement_target_hwnd = None
+        self._selection_end_point = None
         if os.name != 'nt':
             return
         try:
@@ -832,8 +909,140 @@ class WritingToolApp(QtWidgets.QApplication):
             hwnd = user32.GetForegroundWindow()
             self._replacement_target_hwnd = int(hwnd) if hwnd else None
             logging.debug(f'Replacement target HWND: {self._replacement_target_hwnd}')
+            if self._replacement_target_hwnd:
+                self._selection_end_point = self._find_selection_end_point(
+                    self._replacement_target_hwnd
+                )
         except Exception as e:
             logging.warning(f'Could not capture foreground window: {e}')
+
+    def _find_selection_end_point(self, foreground_hwnd):
+        """
+        Locate the screen position just after the selected text.
+
+        Uses the focused edit control's selection range, which gives an exact
+        endpoint for Notepad, RichEdit, and standard Edit controls. Falls back
+        to the system caret, then to the cursor at display time.
+        """
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+        user32.GetGUIThreadInfo.argtypes = [
+            ctypes.c_ulong,
+            ctypes.c_void_p,
+        ]
+        user32.GetGUIThreadInfo.restype = ctypes.c_bool
+        user32.GetClassNameW.argtypes = [
+            wintypes.HWND,
+            wintypes.LPWSTR,
+            ctypes.c_int,
+        ]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.ClientToScreen.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.POINT),
+        ]
+        user32.ClientToScreen.restype = ctypes.c_bool
+        user32.GetClientRect.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.RECT),
+        ]
+        user32.GetClientRect.restype = ctypes.c_bool
+
+        class GUITHREADINFO(ctypes.Structure):
+            _fields_ = [
+                ('cbSize', wintypes.DWORD),
+                ('flags', wintypes.DWORD),
+                ('hwndActive', wintypes.HWND),
+                ('hwndFocus', wintypes.HWND),
+                ('hwndCapture', wintypes.HWND),
+                ('hwndMenuOwner', wintypes.HWND),
+                ('hwndMoveSize', wintypes.HWND),
+                ('hwndCaret', wintypes.HWND),
+                ('rcCaret', wintypes.RECT),
+            ]
+
+        thread_id = user32.GetWindowThreadProcessId(foreground_hwnd, None)
+        info = GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(GUITHREADINFO)
+        if not thread_id or not user32.GetGUIThreadInfo(
+            thread_id, ctypes.byref(info)
+        ):
+            return None
+
+        focus_hwnd = int(info.hwndFocus or foreground_hwnd)
+        class_buffer = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(focus_hwnd, class_buffer, 256)
+        window_class = class_buffer.value.lower()
+
+        if 'edit' in window_class:
+            user32.SendMessageW.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            user32.SendMessageW.restype = ctypes.c_void_p
+
+            start = wintypes.DWORD()
+            end = wintypes.DWORD()
+            user32.SendMessageW(
+                focus_hwnd,
+                0x00B0,  # EM_GETSEL
+                ctypes.addressof(start),
+                ctypes.addressof(end),
+            )
+            if end.value > start.value:
+                packed = user32.SendMessageW(
+                    focus_hwnd,
+                    0x00D6,  # EM_POSFROMCHAR
+                    end.value,
+                    0,
+                )
+                if packed is not None:
+                    x = ctypes.c_short(packed & 0xFFFF).value
+                    y = ctypes.c_short((packed >> 16) & 0xFFFF).value
+                    client_rect = wintypes.RECT()
+                    client_ok = user32.GetClientRect(
+                        focus_hwnd, ctypes.byref(client_rect)
+                    )
+                    point = wintypes.POINT()
+                    point.x = x
+                    point.y = y
+                    if (
+                        client_ok
+                        and 0 <= x <= client_rect.right
+                        and 0 <= y <= client_rect.bottom
+                        and user32.ClientToScreen(
+                            focus_hwnd, ctypes.byref(point)
+                        )
+                    ):
+                        logging.debug(
+                            f'Selection end screen point: ({point.x}, {point.y})'
+                        )
+                        return QtCore.QPoint(int(point.x), int(point.y))
+
+        caret_hwnd = int(info.hwndCaret or 0)
+        if caret_hwnd and (
+            info.rcCaret.right > info.rcCaret.left
+            or info.rcCaret.bottom > info.rcCaret.top
+        ):
+            point = wintypes.POINT()
+            point.x = info.rcCaret.left
+            point.y = info.rcCaret.top
+            if user32.ClientToScreen(caret_hwnd, ctypes.byref(point)):
+                logging.debug(
+                    f'Selection caret screen point: ({point.x}, {point.y})'
+                )
+                return QtCore.QPoint(int(point.x), int(point.y))
+
+        return None
 
     def _ensure_replacement_target_focus(self):
         """
@@ -1363,10 +1572,79 @@ class WritingToolApp(QtWidgets.QApplication):
         logging.info("Received SIGINT. Exiting...")
         self.exit_app()
 
+    def _restart_command(self):
+        """Build the command line needed to relaunch the current app."""
+        if getattr(sys, 'frozen', False):
+            program = sys.executable
+            args = sys.argv[1:]
+            app_dir = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            program = sys.executable
+            args = [os.path.abspath(sys.argv[0])] + sys.argv[1:]
+            app_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+        return program, args, app_dir or os.getcwd()
+
+    def _launch_restart_process(self):
+        """Start a detached replacement process. Returns True on success."""
+        program, args, working_dir = self._restart_command()
+        logging.info(f'Restarting application: {program} {args} (cwd={working_dir})')
+        try:
+            if QtCore.QProcess.startDetached(program, args, working_dir):
+                return True
+        except Exception as e:
+            logging.error(f'QProcess restart failed: {e}')
+
+        try:
+            subprocess.Popen(
+                [program] + args,
+                cwd=working_dir,
+                close_fds=True,
+            )
+            return True
+        except Exception as e:
+            logging.error(f'Subprocess restart failed: {e}')
+            return False
+
+    def restart_app(self):
+        """Relaunch the app automatically instead of asking the user."""
+        if getattr(self, '_restarting', False):
+            return
+        self._restarting = True
+
+        self._cancel_processing_indicator()
+
+        if getattr(self, 'hotkey_listener', None) is not None:
+            logging.debug('Stopping hotkey listener before restart')
+            try:
+                self.hotkey_listener.stop()
+            except Exception as e:
+                logging.warning(f'Could not stop hotkey listener: {e}')
+            self.hotkey_listener = None
+
+        tray_icon = getattr(self, 'tray_icon', None)
+        if tray_icon is not None:
+            try:
+                tray_icon.hide()
+            except Exception:
+                pass
+
+        if not self._launch_restart_process():
+            self._restarting = False
+            QMessageBox.warning(
+                None,
+                'Restart Failed',
+                'Writing Tools could not restart automatically. '
+                'Please close and reopen it manually.'
+            )
+            return
+
+        QtCore.QTimer.singleShot(100, self.quit)
+
     def exit_app(self):
         """
         Exit the application.
         """
+        self._cancel_processing_indicator()
         logging.debug('Stopping the listener')
         if self.hotkey_listener is not None:
             self.hotkey_listener.stop()

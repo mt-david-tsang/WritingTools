@@ -259,6 +259,7 @@ class DraggableButton(QtWidgets.QPushButton):
         self.drag_start_position = None
         self.setAcceptDrops(True)
         self.icon_container = None
+        self.shortcut_text = ""
 
         # Enable mouse tracking and hover events, and styled background
         self.setMouseTracking(True)
@@ -288,6 +289,35 @@ class DraggableButton(QtWidgets.QPushButton):
         """
         self.setStyleSheet(self.base_style)
         logging.debug("DraggableButton initialized")
+
+    def set_shortcut_text(self, text):
+        if self.shortcut_text != text:
+            self.shortcut_text = text
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.shortcut_text or self.popup.edit_mode:
+            return
+
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(
+            QtGui.QPainter.RenderHint.TextAntialiasing, True
+        )
+        badge_font = QtGui.QFont(self.font())
+        base_size = badge_font.pixelSize()
+        if base_size <= 0:
+            base_size = badge_font.pointSizeF() * 96 / 72
+        badge_font.setPixelSize(max(1, round(base_size * 0.7)))
+        painter.setFont(badge_font)
+        painter.setPen(QtGui.QColor("#9e9e9e"))
+        badge_rect = QtCore.QRect(self.width() - 16, 2, 12, 12)
+        painter.drawText(
+            badge_rect,
+            QtCore.Qt.AlignmentFlag.AlignRight
+            | QtCore.Qt.AlignmentFlag.AlignTop,
+            self.shortcut_text,
+        )
 
     def enterEvent(self, event):
         # Only update the hover property if NOT in edit mode.
@@ -387,9 +417,11 @@ class CustomPopupWindow(QtWidgets.QWidget):
         self.input_area = None
         
         self.button_widgets = []
+        self.option_shortcuts = []
 
         logging.debug('Initializing CustomPopupWindow')
         self.init_ui()
+        self._create_option_shortcuts()
 
     def init_ui(self):
         logging.debug('Setting up CustomPopupWindow UI')
@@ -591,15 +623,52 @@ class CustomPopupWindow(QtWidgets.QWidget):
             if os.path.exists(icon_path):
                 b.setIcon(QtGui.QIcon(icon_path))
 
-            # Tooltip surfaces the direct hotkey (if any) for discoverability.
-            # Buttons without a hotkey get no tooltip — keeps things uncluttered.
-            hotkey = (v.get("hotkey") or "").strip()
-            if hotkey:
-                b.setToolTip(f"Direct hotkey: {hotkey}")
+            # Remember the direct hotkey so shortcut tooltips can be rebuilt
+            # after drag-reordering.
+            b.direct_hotkey = (v.get("hotkey") or "").strip()
 
             if not self.edit_mode:
                 b.clicked.connect(partial(self.on_generic_instruction, k))
             self.button_widgets.append(b)
+
+        self._update_shortcut_hints()
+
+    def _create_option_shortcuts(self):
+        """Ctrl+1..Ctrl+9 and Ctrl+0 select the first ten popup options."""
+        for index in range(10):
+            sequence = f"Ctrl+{index + 1}" if index < 9 else "Ctrl+0"
+            shortcut = QtGui.QShortcut(QtGui.QKeySequence(sequence), self)
+            shortcut.setContext(
+                QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut
+            )
+            shortcut.activated.connect(
+                partial(self._activate_option_shortcut, index)
+            )
+            self.option_shortcuts.append(shortcut)
+
+    def _activate_option_shortcut(self, index):
+        if self.edit_mode:
+            return
+        if index < 0 or index >= len(self.button_widgets):
+            return
+        button = self.button_widgets[index]
+        if button.isEnabled() and button.isVisible():
+            button.click()
+
+    def _update_shortcut_hints(self):
+        """Show Ctrl+number hints, preserving direct-hotkey tooltips."""
+        for index, button in enumerate(self.button_widgets):
+            parts = []
+            if index < 10:
+                key = str(index + 1) if index < 9 else "0"
+                parts.append(f"Press Ctrl+{key}")
+                button.set_shortcut_text(key)
+            else:
+                button.set_shortcut_text("")
+            direct_hotkey = getattr(button, 'direct_hotkey', '')
+            if direct_hotkey:
+                parts.append(f"Direct hotkey: {direct_hotkey}")
+            button.setToolTip("\n".join(parts))
 
     def rebuild_grid_layout(self, parent_layout=None):
         """Rebuild grid layout with consistent sizing and proper Add New button placement."""
@@ -637,7 +706,8 @@ class CustomPopupWindow(QtWidgets.QWidget):
                 row += 1
         
         parent_layout.addLayout(grid)
-        
+        self._update_shortcut_hints()
+
         # Add New button (only in edit mode)
         if self.edit_mode:
             add_btn = QPushButton("+ Add New")
@@ -714,6 +784,10 @@ class CustomPopupWindow(QtWidgets.QWidget):
         """Toggle edit mode with improved button labels and state handling."""
         self.edit_mode = not self.edit_mode
         logging.debug(f'Edit mode toggled: {self.edit_mode}')
+        for shortcut in self.option_shortcuts:
+            shortcut.setEnabled(not self.edit_mode)
+        for button in self.button_widgets:
+            button.update()
 
         if self.edit_mode:
             # Switch to edit mode:
@@ -747,17 +821,16 @@ class CustomPopupWindow(QtWidgets.QWidget):
             self.reset_button.hide()
             self.drag_label.hide()
 
-            # Inform the user that the app will close to apply changes
+            # Inform the user that the app will restart to apply changes
             msg = QtWidgets.QMessageBox()
-            msg.setWindowTitle("Quitting to apply changes...")
-            msg.setText("Writing Tools needs to relaunch to apply your changes & will now quit.\nPlease relaunch Writing Tools.exe to see your changes.")
+            msg.setWindowTitle("Restarting to apply changes...")
+            msg.setText("Writing Tools will restart now to apply your changes.")
             msg.setStandardButtons(QtWidgets.QMessageBox.Ok)
             msg.exec_()
 
             self.app.load_options()
             self.close()
-            # Instead of restarting, simply exit the app:
-            QtCore.QTimer.singleShot(100, self.app.exit_app)
+            QtCore.QTimer.singleShot(100, self.app.restart_app)
             return
 
 
@@ -799,8 +872,8 @@ class CustomPopupWindow(QtWidgets.QWidget):
         Reset `options.json` to the DEFAULT_OPTIONS_JSON, then show message & restart.
         """
         confirm_box = QtWidgets.QMessageBox()
-        confirm_box.setWindowTitle("Confirm Reset to Defaults & Quit?")
-        confirm_box.setText("To reset the buttons to their original configuration, Writing Tools would need to quit, so you'd need to relaunch Writing Tools.exe.\nAre you sure you want to continue?")
+        confirm_box.setWindowTitle("Confirm Reset to Defaults & Restart?")
+        confirm_box.setText("To reset the buttons to their original configuration, Writing Tools will restart to apply the change.\nAre you sure you want to continue?")
         confirm_box.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
         confirm_box.setDefaultButton(QtWidgets.QMessageBox.No)
         
@@ -813,7 +886,7 @@ class CustomPopupWindow(QtWidgets.QWidget):
                 # Save and quit
                 self.app.load_options()
                 self.close()
-                QtCore.QTimer.singleShot(100, self.app.exit_app)
+                QtCore.QTimer.singleShot(100, self.app.restart_app)
             
             except Exception as e:
                 logging.error(f"Error resetting options.json: {e}")
@@ -914,13 +987,13 @@ class CustomPopupWindow(QtWidgets.QWidget):
 
             QtWidgets.QMessageBox.information(
                 self,
-                "Quitting to apply button...",
-                "Writing Tools needs to relaunch to apply your fancy button & will now quit.\nPlease relaunch Writing Tools.exe to see your new button."
+                "Restarting to apply button...",
+                "Writing Tools will restart now to apply your new button."
             )
 
             self.app.load_options()
             self.close()
-            QtCore.QTimer.singleShot(100, self.app.exit_app)
+            QtCore.QTimer.singleShot(100, self.app.restart_app)
             return
 
 
@@ -955,22 +1028,22 @@ class CustomPopupWindow(QtWidgets.QWidget):
             # Show message about relaunch requirement
             QtWidgets.QMessageBox.information(
                 self,
-                "Quitting to apply changes to this button...",
-                "Writing Tools needs to relaunch to apply your changes & will now quit.\nPlease relaunch Writing Tools.exe to see your changes."
+                "Restarting to apply changes to this button...",
+                "Writing Tools will restart now to apply your changes."
             )
 
-            # Save and quit
+            # Save and restart
             self.app.load_options()
             self.close()
-            QtCore.QTimer.singleShot(100, self.app.exit_app)
+            QtCore.QTimer.singleShot(100, self.app.restart_app)
             return
 
     def delete_button_clicked(self, btn):
         """Handle deletion of a button."""
         key = btn.key
         confirm = QtWidgets.QMessageBox()
-        confirm.setWindowTitle("Confirm Delete & Quit?")
-        confirm.setText(f"To delete the '{key}' button, Writing Tools would need to quit, so you'd need to relaunch Writing Tools.exe.\nAre you sure you want to continue?")
+        confirm.setWindowTitle("Confirm Delete & Restart?")
+        confirm.setText(f"To delete the '{key}' button, Writing Tools will restart to apply the change.\nAre you sure you want to continue?")
         confirm.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
         confirm.setDefaultButton(QtWidgets.QMessageBox.No)
         
@@ -990,7 +1063,7 @@ class CustomPopupWindow(QtWidgets.QWidget):
                 
                 self.app.load_options()
                 self.close()
-                QtCore.QTimer.singleShot(100, self.app.exit_app)
+                QtCore.QTimer.singleShot(100, self.app.restart_app)
                 
             except Exception as e:
                 logging.error(f"Error deleting button: {e}")

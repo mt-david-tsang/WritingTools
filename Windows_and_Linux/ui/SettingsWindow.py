@@ -442,7 +442,7 @@ class SettingsWindow(QtWidgets.QWidget):
 
         if not self.providers_only:
             restart_text = "<p style='text-align: center;'>" + \
-            _("Please restart Writing Tools for changes to take effect.") + \
+            _("Writing Tools will restart automatically to apply these changes.") + \
             "</p>"
 
             restart_notice = QtWidgets.QLabel(restart_text)
@@ -465,6 +465,7 @@ class SettingsWindow(QtWidgets.QWidget):
 
     def save_settings(self):
         """Save the current settings."""
+        was_providers_only = self.providers_only
         self.app.config['locale'] = 'en'
 
         if not self.providers_only:
@@ -494,6 +495,11 @@ class SettingsWindow(QtWidgets.QWidget):
         self.app.register_hotkey()
         self.providers_only = False
         self.close()
+
+        if not was_providers_only:
+            # The settings UI relies on a restart for some visual changes;
+            # relaunch automatically instead of asking the user to do it.
+            QtCore.QTimer.singleShot(100, self.app.restart_app)
 
     def closeEvent(self, event):
         """Handle window close event."""
